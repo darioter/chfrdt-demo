@@ -1,0 +1,1321 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowRight,
+  BadgeCheck,
+  ChefHat,
+  Clock,
+  MapPin,
+  Navigation,
+  PhoneCall,
+  Receipt,
+  Sparkles,
+  Truck,
+  Users,
+  X,
+} from "lucide-react";
+
+// =========================================
+// CHFRDT BETA – MOCKUP DE VENTA (NEGOCIACIÓN)
+// - Tabs: Usuario / Chef / Tracking (sin APIs)
+// - Compra ingredientes: partner auto (SLA) y runner (estilo apps)
+// - Regla: ingredientes llegan 5–15 min DESPUÉS de la llegada del chef
+// - Mapa mock con animación y autosim
+// =========================================
+
+type ExperienceCategory = "roots" | "signature" | "world" | "design" | "healthy" | "corporate";
+type ServiceType = "cocina" | "cocina-servicio" | "viandas";
+
+type GroceryPartner = "none" | "rappi" | "pedidosya" | "ubereats";
+
+type RunnerVehicle = "moto" | "auto" | "bici";
+interface GroceryRunner {
+  id: string;
+  name: string;
+  rating: number;
+  phone: string;
+  vehicle: RunnerVehicle;
+  plate?: string;
+}
+
+type GroceryStatus = "disabled" | "dispatching" | "on_the_way" | "arrived" | "handed_off";
+
+type OrderStatus =
+  | "idle"
+  | "draft"
+  | "chef_notified"
+  | "accepted"
+  | "on_the_way"
+  | "arrived"
+  | "in_service"
+  | "completed";
+
+interface Experience {
+  id: string;
+  name: string;
+  category: ExperienceCategory;
+  short: string;
+  includes: string[];
+  // tiempo base (demo): ayuda a estimar horas
+  baseHours: number;
+}
+
+interface ChefProfile {
+  id: string;
+  name: string;
+  rating: number;
+  specialties: string[];
+  safeLevel: "SAFE+" | "SAFE Elite";
+  sanitaryValidUntil: string;
+  location: string;
+}
+
+interface OrderDraft {
+  experienceId: string;
+  experienceName: string;
+  people: number;
+  serviceType: ServiceType;
+  date: string;
+  time: string;
+  addressLabel: string;
+  notes: string;
+  suggestedRoles: string[];
+}
+
+interface PricingBreakdown {
+  hours: number;
+  hourlyRate: number;
+  base: number;
+  perPerson: number;
+  roles: number;
+  subtotal: number;
+}
+
+interface GroceryState {
+  enabled: boolean;
+  partner: GroceryPartner;
+  status: GroceryStatus;
+  etaMinutes?: number;
+  cartUSD: number;
+  serviceFeeUSD: number;
+
+  minAfterChefArriveMin: number;
+  maxAfterChefArriveMin: number;
+  plannedAfterChefArriveMin?: number;
+
+  runner?: GroceryRunner;
+  arrivedAtISO?: string;
+}
+
+type PaymentStatus = "unpaid" | "captured" | "refunded";
+interface PaymentState {
+  status: PaymentStatus;
+  method: "card" | "pix";
+  tip: number;
+  platformFeeRate: number;
+  processorFeeRate: number;
+  processorFixed: number;
+  refundReason?: string;
+}
+
+interface ActiveOrder {
+  id: string;
+  createdAt: string;
+  status: OrderStatus;
+  draft: OrderDraft;
+  assignedChefId?: string;
+  assignedChefName?: string;
+  etaMinutes?: number;
+  serviceProgress?: number;
+  autoDriver?: boolean;
+  pricing?: PricingBreakdown;
+  payment?: PaymentState;
+  grocery?: GroceryState;
+  geo?: {
+    home: { x: number; y: number };
+    chefStart: { x: number; y: number };
+    chefNow: { x: number; y: number };
+    progress: number;
+
+    courierStart?: { x: number; y: number };
+    courierNow?: { x: number; y: number };
+    courierProgress?: number;
+  };
+}
+
+const EXPERIENCES: Experience[] = [
+  {
+    id: "roots-italiana",
+    name: "Roots Italiana",
+    category: "roots",
+    short: "Lasagna casera, polpette y tiramisú como en casa de la nonna.",
+    includes: ["Chef", "Menú completo", "Limpieza de área"],
+    baseHours: 4,
+  },
+  {
+    id: "roots-argentina",
+    name: "Roots Argentina (Horno/Carne)",
+    category: "roots",
+    short: "Empanadas, pastel de papas y flan casero con dulce de leche.",
+    includes: ["Chef", "Menú completo", "Opcional maridaje"],
+    baseHours: 5,
+  },
+  {
+    id: "signature-author",
+    name: "Signature de Autor",
+    category: "signature",
+    short: "Menú de 3 pasos diseñado por el chef según tus gustos.",
+    includes: ["Chef Elite", "Menú 3 pasos", "Presentación"],
+    baseHours: 6,
+  },
+  {
+    id: "world-sushi",
+    name: "World Tour: Sushi Night",
+    category: "world",
+    short: "Experiencia de sushi con rolls, nigiris y mise en place japonesa.",
+    includes: ["Chef", "Assist", "Degustación"],
+    baseHours: 5,
+  },
+  {
+    id: "healthy-week",
+    name: "Healthy Week (Viandas)",
+    category: "healthy",
+    short: "Plan de viandas saludables para 3 o 5 días.",
+    includes: ["Chef", "Planificación", "Etiquetado"],
+    baseHours: 3,
+  },
+];
+
+const CHEFS: ChefProfile[] = [
+  {
+    id: "chef-1",
+    name: "Lucía Battioli",
+    rating: 4.9,
+    specialties: ["Italian Roots", "Signature", "Design Edition"],
+    safeLevel: "SAFE Elite",
+    sanitaryValidUntil: "05/2026",
+    location: "Nordelta, Zona Norte",
+  },
+  {
+    id: "chef-2",
+    name: "Martín Herrera",
+    rating: 4.8,
+    specialties: ["Asado Gourmet", "Roots Argentina", "Corporate"],
+    safeLevel: "SAFE+",
+    sanitaryValidUntil: "11/2025",
+    location: "CABA – Palermo",
+  },
+];
+
+const RUNNERS: Record<GroceryPartner, GroceryRunner[]> = {
+  none: [],
+  rappi: [
+    { id: "r-1", name: "Nico R.", rating: 4.92, phone: "+54 11 4000-1201", vehicle: "moto", plate: "A123BCD" },
+    { id: "r-2", name: "Mica S.", rating: 4.88, phone: "+54 11 4000-1202", vehicle: "bici" },
+  ],
+  pedidosya: [{ id: "p-1", name: "Eze P.", rating: 4.85, phone: "+54 11 4000-2201", vehicle: "moto", plate: "AB456CD" }],
+  ubereats: [{ id: "u-1", name: "Tom U.", rating: 4.9, phone: "+54 11 4000-3201", vehicle: "auto", plate: "AA777AA" }],
+};
+
+function clamp01(n: number) {
+  return Math.max(0, Math.min(1, n));
+}
+function lerp(a: number, b: number, t: number) {
+  return a + (b - a) * t;
+}
+function nowISO() {
+  return new Date().toISOString();
+}
+function money(n: number) {
+  return `USD ${n.toFixed(0)}`;
+}
+
+function chooseBestPartner(): GroceryPartner {
+  // demo: siempre rappi (en producción: SLA/cobertura/costo)
+  return "rappi";
+}
+function pickRunner(partner: GroceryPartner): GroceryRunner | undefined {
+  const arr = RUNNERS[partner] || [];
+  if (!arr.length) return undefined;
+  return arr[Math.floor(Math.random() * arr.length)];
+}
+
+function estimateUSD(people: number, serviceType: ServiceType, suggestedRoles: string[], exp: Experience): PricingBreakdown {
+  // mínimos realistas
+  const minHoursByService: Record<ServiceType, number> = { "cocina": 3.5, "cocina-servicio": 4.5, viandas: 3.0 };
+  let hours = Math.max(minHoursByService[serviceType], exp.baseHours);
+
+  // escala por cantidad de personas
+  if (serviceType !== "viandas" && people > 4) hours += Math.ceil((people - 4) / 2) * 0.5;
+
+  // roles suman coordinación / tiempos
+  if (suggestedRoles.includes("Assist")) hours += 0.5;
+
+  // redondeo a 0.5h
+  hours = Math.round(hours * 2) / 2;
+
+  // tarifario demo
+  const hourlyRate = 42; // USD/h
+  const base = 20; // setup/traslado
+  const perPerson = serviceType === "viandas" ? Math.max(0, people - 1) * 3 : Math.max(0, people - 2) * 6;
+  const roles = (suggestedRoles.includes("Serve") ? 30 : 0) + (suggestedRoles.includes("Assist") ? 25 : 0);
+  const subtotal = base + hourlyRate * hours + perPerson + roles;
+
+  return { hours, hourlyRate, base, perPerson, roles, subtotal };
+}
+
+function computeSettlement(pricing: PricingBreakdown, payment: PaymentState, grocery?: GroceryState) {
+  const service = pricing.subtotal;
+  const groceries = grocery?.enabled ? grocery.cartUSD + grocery.serviceFeeUSD : 0;
+  const totalCharge = service + groceries + payment.tip;
+
+  const processorFee = totalCharge * payment.processorFeeRate + payment.processorFixed;
+  const platformFee = service * payment.platformFeeRate; // fee sobre servicio
+  const chefEarnings = Math.max(0, service - platformFee) + payment.tip;
+
+  return {
+    service,
+    groceries,
+    totalCharge,
+    processorFee,
+    platformFee,
+    chefEarnings,
+  };
+}
+
+// -----------------------------------------
+// UI
+// -----------------------------------------
+
+const Card: React.FC<{ children: React.ReactNode; className?: string }> = ({ children, className = "" }) => (
+  <div className={`rounded-2xl border border-slate-200 bg-white/80 shadow-sm backdrop-blur-sm ${className}`}>{children}</div>
+);
+
+const Badge: React.FC<{ label: string; variant?: "default" | "soft" | "outline" | "danger" }> = ({ label, variant = "default" }) => {
+  const base = "inline-flex items-center rounded-full border px-3 py-0.5 text-xs font-medium";
+  if (variant === "outline") return <span className={`${base} border-slate-300 text-slate-700 bg-white`}>{label}</span>;
+  if (variant === "soft") return <span className={`${base} border-transparent bg-slate-100 text-slate-700`}>{label}</span>;
+  if (variant === "danger") return <span className={`${base} border-transparent bg-rose-600 text-white`}>{label}</span>;
+  return <span className={`${base} border-transparent bg-slate-900 text-slate-50`}>{label}</span>;
+};
+
+const IconPill: React.FC<{ icon: React.ReactNode; title: string; desc?: string }> = ({ icon, title, desc }) => (
+  <div className="flex items-start gap-2 rounded-2xl border border-slate-200 bg-white px-3 py-2">
+    <div className="mt-0.5 text-slate-600">{icon}</div>
+    <div className="min-w-0">
+      <p className="text-xs font-semibold text-slate-900">{title}</p>
+      {desc ? <p className="text-[11px] text-slate-500 line-clamp-2">{desc}</p> : null}
+    </div>
+  </div>
+);
+
+// -----------------------------------------
+// Map mock
+// -----------------------------------------
+
+const MapMock: React.FC<{
+  home: { x: number; y: number };
+  chef: { x: number; y: number };
+  chefStart: { x: number; y: number };
+  status: OrderStatus;
+  etaMinutes?: number;
+  courier?: { x: number; y: number };
+  courierEtaMinutes?: number;
+  groceryStatus?: GroceryStatus;
+  groceryPartner?: GroceryPartner;
+}> = ({ home, chef, chefStart, status, etaMinutes, courier, courierEtaMinutes, groceryStatus, groceryPartner }) => {
+  const showCourier = !!courier && (groceryStatus === "dispatching" || groceryStatus === "on_the_way" || groceryStatus === "arrived");
+
+  return (
+    <Card className="p-4">
+      <div className="flex items-center justify-between gap-2">
+        <div>
+          <p className="text-xs uppercase tracking-[0.2em] text-slate-500">Mapa (mock)</p>
+          <p className="text-sm font-semibold text-slate-900">Chef en camino + compra coordinada</p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Badge label={`Estado: ${status}`} variant="soft" />
+          {typeof etaMinutes === "number" ? <Badge label={`ETA chef: ${etaMinutes}m`} variant="outline" /> : null}
+          {groceryPartner && groceryPartner !== "none" ? <Badge label={`Partner: ${groceryPartner.toUpperCase()}`} variant="outline" /> : null}
+          {typeof courierEtaMinutes === "number" && groceryStatus && groceryStatus !== "disabled" ? (
+            <Badge label={`ETA compra: ${courierEtaMinutes}m`} variant="outline" />
+          ) : null}
+        </div>
+      </div>
+
+      <div className="mt-3 overflow-hidden rounded-2xl border border-slate-200 bg-slate-50">
+        <svg viewBox="0 0 640 300" className="h-[240px] w-full">
+          <defs>
+            <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stopColor="rgba(148,163,184,0.25)" />
+              <stop offset="1" stopColor="rgba(148,163,184,0.08)" />
+            </linearGradient>
+          </defs>
+          <rect x="0" y="0" width="640" height="300" fill="url(#g)" />
+
+          {/* route */}
+          <path
+            d={`M ${chefStart.x} ${chefStart.y} C ${chefStart.x + 140} ${chefStart.y + 80}, ${home.x - 140} ${home.y - 40}, ${home.x} ${home.y}`}
+            fill="none"
+            stroke="rgba(51,65,85,0.25)"
+            strokeWidth="3"
+          />
+
+          {/* home */}
+          <circle cx={home.x} cy={home.y} r={16} fill="rgba(16,185,129,0.18)" />
+          <circle cx={home.x} cy={home.y} r={9} fill="rgba(16,185,129,0.95)" />
+          <text x={home.x + 18} y={home.y + 4} fontSize="12" fill="rgba(15,23,42,0.85)">
+            Hogar
+          </text>
+
+          {/* chef */}
+          <circle cx={chef.x} cy={chef.y} r={16} fill="rgba(99,102,241,0.18)" />
+          <circle cx={chef.x} cy={chef.y} r={9} fill="rgba(99,102,241,0.95)" />
+          <text x={chef.x + 18} y={chef.y + 4} fontSize="12" fill="rgba(15,23,42,0.85)">
+            Chef
+          </text>
+
+          {/* courier */}
+          {showCourier ? (
+            <g>
+              <circle cx={courier!.x} cy={courier!.y} r={14} fill="rgba(245,158,11,0.22)" />
+              <circle cx={courier!.x} cy={courier!.y} r={8} fill="rgba(245,158,11,0.95)" />
+              <text x={courier!.x + 14} y={courier!.y + 4} fontSize="12" fill="rgba(15,23,42,0.8)">
+                Repartidor
+              </text>
+            </g>
+          ) : null}
+        </svg>
+      </div>
+
+      <p className="mt-2 text-[11px] text-slate-600">
+        Regla demo: la <span className="font-semibold">mise en place llega 5–15 min después</span> de que el chef marca “Llegué”.
+      </p>
+    </Card>
+  );
+};
+
+// -----------------------------------------
+// Autosim
+// -----------------------------------------
+
+function advanceChef(prev: ActiveOrder, step: number): ActiveOrder {
+  if (!prev.geo) return prev;
+  const p = clamp01((prev.geo.progress ?? 0) + step);
+  const x = lerp(prev.geo.chefStart.x, prev.geo.home.x, p);
+  const y = lerp(prev.geo.chefStart.y, prev.geo.home.y, p);
+  const eta = Math.max(0, Math.round((1 - p) * 22));
+  return {
+    ...prev,
+    etaMinutes: eta,
+    geo: { ...prev.geo, progress: p, chefNow: { x, y } },
+  };
+}
+
+function advanceCourier(prev: ActiveOrder, step: number): ActiveOrder {
+  if (!prev.geo || !prev.grocery?.enabled) return prev;
+  if (!prev.geo.courierStart || !prev.geo.courierNow) return prev;
+
+  const g = prev.grocery;
+  const geo = prev.geo;
+  const p2 = clamp01((geo.courierProgress ?? 0) + step);
+  const x = lerp(geo.courierStart.x, geo.home.x, p2);
+  const y = lerp(geo.courierStart.y, geo.home.y, p2);
+
+  const planned = typeof g.plannedAfterChefArriveMin === "number" ? g.plannedAfterChefArriveMin : g.maxAfterChefArriveMin;
+  const eta = Math.max(0, Math.round((1 - p2) * Math.max(1, planned)));
+
+  let nextStatus: GroceryStatus = g.status;
+  if (g.status === "dispatching") nextStatus = "on_the_way";
+  if (p2 >= 1) nextStatus = "arrived";
+
+  return {
+    ...prev,
+    grocery: { ...g, status: nextStatus, etaMinutes: eta },
+    geo: { ...geo, courierProgress: p2, courierNow: { x, y } },
+  };
+}
+
+const AutoSimControls: React.FC<{ order: ActiveOrder | null; setOrder: React.Dispatch<React.SetStateAction<ActiveOrder | null>> }> = ({
+  order,
+  setOrder,
+}) => {
+  const intervalRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (intervalRef.current) window.clearInterval(intervalRef.current);
+    };
+  }, []);
+
+  const start = () => {
+    if (!order) return;
+    if (intervalRef.current) window.clearInterval(intervalRef.current);
+
+    setOrder((p) => (p ? { ...p, autoDriver: true } : p));
+
+    intervalRef.current = window.setInterval(() => {
+      setOrder((prev) => {
+        if (!prev) return prev;
+        if (!prev.autoDriver) return prev;
+
+        let next = { ...prev };
+
+        // status machine
+        if (next.status === "chef_notified") next.status = "accepted";
+        if (next.status === "accepted") next.status = "on_the_way";
+
+        // move chef
+        if (next.status === "on_the_way") {
+          next = advanceChef(next, 0.06);
+          if ((next.geo?.progress ?? 0) >= 1) {
+            next.status = "arrived";
+          }
+        }
+
+        // grocery logic: only after chef arrived
+        if (next.grocery?.enabled && next.grocery.status !== "handed_off") {
+          const g = next.grocery;
+          const canCourierMove = next.status === "arrived" || next.status === "in_service" || next.status === "completed";
+
+          if (!canCourierMove) {
+            next.grocery = { ...g, status: "dispatching", etaMinutes: g.maxAfterChefArriveMin };
+          } else {
+            // plan 5–15 min once
+            const planned =
+              typeof g.plannedAfterChefArriveMin === "number"
+                ? g.plannedAfterChefArriveMin
+                : Math.floor(Math.random() * (g.maxAfterChefArriveMin - g.minAfterChefArriveMin + 1)) + g.minAfterChefArriveMin;
+
+            if (g.plannedAfterChefArriveMin !== planned || g.status === "dispatching") {
+              next.grocery = { ...g, plannedAfterChefArriveMin: planned, etaMinutes: planned, status: "on_the_way" };
+            }
+
+            const step = 0.4 / planned; // 5 -> 0.08 | 15 -> 0.026
+            next = advanceCourier(next, step);
+
+            // arrived: show 1.2s, then handoff
+            if (next.grocery?.status === "arrived") {
+              const g2 = next.grocery;
+              const arrivedAt = g2.arrivedAtISO || nowISO();
+              next.grocery = { ...g2, arrivedAtISO: arrivedAt, etaMinutes: 0 };
+              const ms = Date.now() - new Date(arrivedAt).getTime();
+              if (ms > 1200) {
+                next.grocery = { ...next.grocery, status: "handed_off", etaMinutes: 0 };
+              }
+            }
+          }
+        }
+
+        // in_service after arrived (simple)
+        if (next.status === "arrived") {
+          // small delay-ish: once grocery is handed off or if no grocery
+          const ok = !next.grocery?.enabled || next.grocery.status === "handed_off";
+          if (ok) next.status = "in_service";
+        }
+
+        if (next.status === "in_service") {
+          const hours = next.pricing?.hours ?? 5;
+          const step = 0.48 / Math.max(2, hours);
+          const sp = clamp01((next.serviceProgress ?? 0) + step);
+          next.serviceProgress = sp;
+          if (sp >= 1) next.status = "completed";
+        }
+
+        if (next.status === "completed") {
+          next.autoDriver = false;
+        }
+
+        return next;
+      });
+    }, 650);
+  };
+
+  const stop = () => {
+    if (intervalRef.current) window.clearInterval(intervalRef.current);
+    intervalRef.current = null;
+    setOrder((p) => (p ? { ...p, autoDriver: false } : p));
+  };
+
+  return (
+    <div className="flex flex-wrap gap-2">
+      <button
+        onClick={start}
+        disabled={!order}
+        className="rounded-full bg-slate-900 px-4 py-2 text-xs font-medium text-white disabled:opacity-50"
+      >
+        Auto sim
+      </button>
+      <button
+        onClick={stop}
+        className="rounded-full border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-800"
+      >
+        Stop
+      </button>
+    </div>
+  );
+};
+
+// -----------------------------------------
+// Apps
+// -----------------------------------------
+
+const PaymentsApp: React.FC<{ order: ActiveOrder | null; setOrder: React.Dispatch<React.SetStateAction<ActiveOrder | null>> }> = ({
+  order,
+  setOrder,
+}) => {
+  const hasOrder = !!order?.pricing && !!order?.payment;
+
+  const [tipDraft, setTipDraft] = useState<number>(0);
+  const [methodDraft, setMethodDraft] = useState<"card" | "pix">("card");
+
+  useEffect(() => {
+    if (!order?.payment) return;
+    setTipDraft(order.payment.tip ?? 0);
+    setMethodDraft(order.payment.method ?? "card");
+  }, [order?.payment?.tip, order?.payment?.method]);
+
+  const pricing = order?.pricing;
+  const payment = order?.payment;
+  const grocery = order?.grocery;
+
+  const settlement = useMemo(() => {
+    if (!pricing || !payment) return null;
+    return computeSettlement(pricing, payment, grocery);
+  }, [pricing, payment, grocery]);
+
+  const applyPaymentDraft = () => {
+    setOrder((p) => {
+      if (!p || !p.payment) return p;
+      return {
+        ...p,
+        payment: {
+          ...p.payment,
+          tip: Math.max(0, Math.round(tipDraft)),
+          method: methodDraft,
+        },
+      };
+    });
+  };
+
+  const capture = () => {
+    setOrder((p) => {
+      if (!p?.payment) return p;
+      return { ...p, payment: { ...p.payment, status: "captured" } };
+    });
+  };
+
+  const refund = () => {
+    setOrder((p) => {
+      if (!p?.payment) return p;
+      return { ...p, payment: { ...p.payment, status: "refunded", refundReason: "Demo: devolución por incidencia" } };
+    });
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center gap-3">
+        <div className="inline-flex h-10 w-10 items-center justify-center rounded-2xl bg-amber-500 text-white font-bold text-lg">$</div>
+        <div>
+          <p className="text-xs uppercase tracking-[0.2em] text-slate-500">Pagos</p>
+          <h2 className="text-lg font-semibold text-slate-900">Cobro al cliente + propina + liquidación</h2>
+        </div>
+      </div>
+
+      {!hasOrder ? (
+        <Card className="p-4">
+          <p className="text-sm font-semibold text-slate-900">No hay pedido para cobrar</p>
+          <p className="mt-1 text-[11px] text-slate-600">Creá un pedido desde la solapa Usuario para ver la simulación de pagos.</p>
+        </Card>
+      ) : (
+        <div className="grid gap-3 lg:grid-cols-2">
+          <Card className="p-4">
+            <p className="text-sm font-semibold text-slate-900">Checkout (cliente)</p>
+            <p className="mt-1 text-[11px] text-slate-600">Simulación: el usuario paga servicio + compras (si aplica) y deja propina desde la app.</p>
+
+            <div className="mt-3 grid gap-3 md:grid-cols-2">
+              <div>
+                <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Método</p>
+                <select
+                  value={methodDraft}
+                  onChange={(e) => setMethodDraft(e.target.value as any)}
+                  className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs"
+                >
+                  <option value="card">Tarjeta</option>
+                  <option value="pix">PIX</option>
+                </select>
+              </div>
+
+              <div>
+                <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Propina</p>
+                <input
+                  type="number"
+                  min={0}
+                  value={tipDraft}
+                  onChange={(e) => setTipDraft(Number(e.target.value))}
+                  className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs"
+                />
+                <p className="mt-1 text-[10px] text-slate-500">Sugerencias: 5 / 10 / 15</p>
+              </div>
+            </div>
+
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button
+                onClick={() => setTipDraft(5)}
+                className="rounded-full border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-800"
+              >
+                +5
+              </button>
+              <button
+                onClick={() => setTipDraft(10)}
+                className="rounded-full border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-800"
+              >
+                +10
+              </button>
+              <button
+                onClick={() => setTipDraft(15)}
+                className="rounded-full border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-800"
+              >
+                +15
+              </button>
+              <button
+                onClick={applyPaymentDraft}
+                className="rounded-full bg-slate-900 px-4 py-2 text-xs font-medium text-white"
+              >
+                Guardar
+              </button>
+            </div>
+
+            <div className="mt-4 rounded-2xl border border-slate-200 bg-slate-50 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-slate-900">Estado del pago</p>
+                <Badge label={payment!.status} variant={payment!.status === "captured" ? "default" : payment!.status === "refunded" ? "danger" : "soft"} />
+              </div>
+
+              <div className="mt-2 space-y-1 text-[11px] text-slate-700">
+                <div className="flex items-center justify-between">
+                  <span>Servicio</span>
+                  <span className="font-medium">{money(settlement?.service ?? 0)}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span>Compra ingredientes</span>
+                  <span className="font-medium">{money(settlement?.groceries ?? 0)}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span>Propina</span>
+                  <span className="font-medium">{money(payment!.tip ?? 0)}</span>
+                </div>
+                <div className="mt-2 flex items-center justify-between border-t border-slate-200 pt-2">
+                  <span className="text-xs font-semibold text-slate-900">Total a cobrar</span>
+                  <span className="text-xs font-semibold text-slate-900">{money(settlement?.totalCharge ?? 0)}</span>
+                </div>
+              </div>
+
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button
+                  onClick={capture}
+                  disabled={payment!.status === "captured"}
+                  className="rounded-full bg-emerald-600 px-4 py-2 text-xs font-medium text-white disabled:opacity-50"
+                >
+                  Simular cobro
+                </button>
+                <button
+                  onClick={refund}
+                  disabled={payment!.status !== "captured"}
+                  className="rounded-full border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-800 disabled:opacity-50"
+                >
+                  Simular devolución
+                </button>
+              </div>
+
+              {payment!.status === "refunded" && payment!.refundReason ? (
+                <p className="mt-2 text-[10px] text-slate-500">Motivo: {payment!.refundReason}</p>
+              ) : null}
+            </div>
+          </Card>
+
+          <Card className="p-4">
+            <p className="text-sm font-semibold text-slate-900">Liquidación (plataforma → chef)</p>
+            <p className="mt-1 text-[11px] text-slate-600">
+              Preview: la plataforma cobra al cliente, descuenta fees y liquida al chef (incluye propina). En producción esto se ejecuta al completar el servicio.
+            </p>
+
+            <div className="mt-4 grid gap-3 md:grid-cols-2">
+              <IconPill
+                icon={<BadgeCheck className="h-4 w-4" />}
+                title="Fee plataforma"
+                desc={`${Math.round((payment!.platformFeeRate ?? 0) * 100)}% sobre servicio`}
+              />
+              <IconPill
+                icon={<Receipt className="h-4 w-4" />}
+                title="Fee procesador"
+                desc={`${Math.round((payment!.processorFeeRate ?? 0) * 100)}% + ${money(payment!.processorFixed ?? 0)}`}
+              />
+            </div>
+
+            <div className="mt-4 rounded-2xl border border-slate-200 bg-white p-3">
+              <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Resumen</p>
+              <div className="mt-2 space-y-1 text-[11px] text-slate-700">
+                <div className="flex items-center justify-between">
+                  <span>Total cobrado</span>
+                  <span className="font-medium">{money(settlement?.totalCharge ?? 0)}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span>Fee procesador (aprox.)</span>
+                  <span className="font-medium">{money(settlement?.processorFee ?? 0)}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span>Fee plataforma</span>
+                  <span className="font-medium">{money(settlement?.platformFee ?? 0)}</span>
+                </div>
+                <div className="mt-2 flex items-center justify-between border-t border-slate-200 pt-2">
+                  <span className="text-xs font-semibold text-slate-900">Liquidación al chef</span>
+                  <span className="text-xs font-semibold text-slate-900">{money(settlement?.chefEarnings ?? 0)}</span>
+                </div>
+              </div>
+              <p className="mt-2 text-[10px] text-slate-500">
+                Nota: compras de ingredientes se pagan al partner. La liquidación al chef se calcula sobre el servicio + propina.
+              </p>
+            </div>
+
+            <div className="mt-4 rounded-2xl border border-slate-200 bg-slate-50 p-3">
+              <p className="text-xs font-semibold text-slate-900">Checklist de control anti-offplatform (demo)</p>
+              <ul className="mt-2 list-disc pl-5 text-[11px] text-slate-700 space-y-1">
+                <li>Propina solo in-app (sin efectivo).</li>
+                <li>Eventos de estado (salida/llegada/inicio) registrados.</li>
+                <li>Horas extra solo con solicitud en app + aprobación.</li>
+              </ul>
+            </div>
+          </Card>
+        </div>
+      )}
+    </div>
+  );
+};
+
+const UserApp: React.FC<{ order: ActiveOrder | null; setOrder: React.Dispatch<React.SetStateAction<ActiveOrder | null>> }> = ({
+  order,
+  setOrder,
+}) => {
+  const [category, setCategory] = useState<ExperienceCategory | "all">("all");
+  const experiencesFiltered = useMemo(() => (category === "all" ? EXPERIENCES : EXPERIENCES.filter((e) => e.category === category)), [category]);
+
+  const [experienceId, setExperienceId] = useState(EXPERIENCES[0].id);
+  useEffect(() => {
+    if (!experiencesFiltered.some((e) => e.id === experienceId)) setExperienceId(experiencesFiltered[0]?.id || EXPERIENCES[0].id);
+  }, [experiencesFiltered, experienceId]);
+
+  const selectedExp = useMemo(() => EXPERIENCES.find((e) => e.id === experienceId) || EXPERIENCES[0], [experienceId]);
+
+  const [serviceType, setServiceType] = useState<ServiceType>("cocina-servicio");
+  const [people, setPeople] = useState<number>(4);
+  const [addressLabel, setAddressLabel] = useState("Nordelta – La Isla");
+  const [notes, setNotes] = useState("Demo: alergias/preferencias.");
+  const [date, setDate] = useState("15/12/2025");
+  const [time, setTime] = useState("20:30");
+  const [buyGroceries, setBuyGroceries] = useState(true);
+
+  const suggestedRoles = useMemo(() => {
+    const roles = ["Chef"] as string[];
+    if (serviceType === "cocina-servicio") roles.push("Serve");
+    if (selectedExp.id.includes("sushi")) roles.push("Assist");
+    if (people >= 8 && !roles.includes("Assist")) roles.push("Assist");
+    return roles;
+  }, [serviceType, selectedExp.id, people]);
+
+  const pricingPreview = useMemo(() => estimateUSD(people, serviceType, suggestedRoles, selectedExp), [people, serviceType, suggestedRoles, selectedExp]);
+
+  const createOrder = () => {
+    const now = new Date();
+    const partner = buyGroceries ? chooseBestPartner() : "none";
+
+    const grocery: GroceryState = {
+      enabled: buyGroceries,
+      partner,
+      status: buyGroceries ? "dispatching" : "disabled",
+      etaMinutes: buyGroceries ? 15 : undefined,
+      cartUSD: buyGroceries ? 42 : 0,
+      serviceFeeUSD: buyGroceries ? 6 : 0,
+      minAfterChefArriveMin: 5,
+      maxAfterChefArriveMin: 15,
+      runner: buyGroceries ? pickRunner(partner) : undefined,
+    };
+
+    const draft: OrderDraft = {
+      experienceId: selectedExp.id,
+      experienceName: selectedExp.name,
+      people,
+      serviceType,
+      date,
+      time,
+      addressLabel,
+      notes,
+      suggestedRoles,
+    };
+
+    const payment: PaymentState = {
+      status: "unpaid",
+      method: "card",
+      tip: 0,
+      platformFeeRate: 0.18,
+      processorFeeRate: 0.03,
+      processorFixed: 0.3,
+    };
+
+    setOrder({
+      id: `order-${Math.random().toString(16).slice(2, 8)}`,
+      createdAt: now.toISOString(),
+      status: "chef_notified",
+      draft,
+      etaMinutes: 22,
+      serviceProgress: 0,
+      autoDriver: false,
+      pricing: pricingPreview,
+      payment,
+      grocery,
+      geo: {
+        home: { x: 520, y: 160 },
+        chefStart: { x: 120, y: 70 },
+        chefNow: { x: 120, y: 70 },
+        progress: 0,
+        courierStart: { x: 80, y: 220 },
+        courierNow: { x: 80, y: 220 },
+        courierProgress: 0,
+      },
+    });
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center gap-3">
+        <div className="inline-flex h-10 w-10 items-center justify-center rounded-2xl bg-slate-900 text-slate-50 font-bold text-lg">CH</div>
+        <div>
+          <p className="text-xs uppercase tracking-[0.2em] text-slate-500">App Usuario</p>
+          <h2 className="text-lg font-semibold text-slate-900 flex items-center gap-2">
+            Elegí receta + servicio
+            <Sparkles className="h-4 w-4 text-amber-400" />
+          </h2>
+        </div>
+      </div>
+
+      <Card className="p-4">
+        <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
+          <div>
+            <p className="text-sm font-semibold text-slate-900">Armar pedido</p>
+            <p className="mt-1 text-[11px] text-slate-600">Simulación: experiencia, tipo de servicio, fecha/hora y compra de ingredientes.</p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button onClick={createOrder} className="inline-flex items-center gap-2 rounded-full bg-slate-900 px-4 py-2 text-xs font-medium text-slate-50 hover:bg-slate-800">
+              Confirmar pedido (demo)
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+            <button onClick={() => setOrder(null)} className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-800 hover:border-slate-400">
+              Limpiar
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-3 grid gap-3 md:grid-cols-3">
+          <div>
+            <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Categoría</p>
+            <select value={category} onChange={(e) => setCategory(e.target.value as any)} className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs">
+              <option value="all">Todas</option>
+              <option value="roots">Roots</option>
+              <option value="signature">Signature</option>
+              <option value="world">World</option>
+              <option value="design">Design</option>
+              <option value="healthy">Healthy</option>
+              <option value="corporate">Corporate</option>
+            </select>
+          </div>
+
+          <div className="md:col-span-2">
+            <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Experiencia</p>
+            <select value={experienceId} onChange={(e) => setExperienceId(e.target.value)} className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs">
+              {experiencesFiltered.map((exp) => (
+                <option key={exp.id} value={exp.id}>
+                  {exp.name}
+                </option>
+              ))}
+            </select>
+            <p className="mt-1 text-[11px] text-slate-600">{selectedExp.short}</p>
+          </div>
+
+          <div>
+            <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Tipo de servicio</p>
+            <select value={serviceType} onChange={(e) => setServiceType(e.target.value as ServiceType)} className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs">
+              <option value="cocina-servicio">Cocina + servicio a la mesa</option>
+              <option value="cocina">Solo cocina (sin mesa)</option>
+              <option value="viandas">Viandas (batch)</option>
+            </select>
+          </div>
+
+          <div>
+            <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Personas</p>
+            <input type="number" min={1} max={12} value={people} onChange={(e) => setPeople(Number(e.target.value))} className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs" />
+          </div>
+
+          <div>
+            <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Fecha</p>
+            <input value={date} onChange={(e) => setDate(e.target.value)} className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs" placeholder="DD/MM/AAAA" />
+          </div>
+
+          <div>
+            <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Horario</p>
+            <select value={time} onChange={(e) => setTime(e.target.value)} className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs">
+              {["19:30", "20:00", "20:30", "21:00", "21:30"].map((t) => (
+                <option key={t} value={t}>
+                  {t}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="md:col-span-2">
+            <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Domicilio (label)</p>
+            <input value={addressLabel} onChange={(e) => setAddressLabel(e.target.value)} className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs" />
+          </div>
+
+          <div className="md:col-span-3">
+            <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Notas</p>
+            <input value={notes} onChange={(e) => setNotes(e.target.value)} className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs" />
+          </div>
+        </div>
+
+        <div className="mt-3 grid gap-3 md:grid-cols-3">
+          <div className="rounded-2xl border border-slate-200 bg-white p-3">
+            <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Compra de materia prima</p>
+            <label className="mt-2 flex items-center gap-2 text-xs text-slate-800">
+              <input type="checkbox" checked={buyGroceries} onChange={(e) => setBuyGroceries(e.target.checked)} />
+              Incluir compra coordinada
+            </label>
+            <p className="mt-2 text-[11px] text-slate-600">
+              La plataforma gestiona el carrito y elige el mejor partner. Entrega: <span className="font-semibold">5–15 min</span> después de la llegada del chef.
+            </p>
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 bg-white p-3">
+            <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Servicio (estimado)</p>
+            <p className="mt-1 text-xs font-semibold text-slate-900">{money(pricingPreview.subtotal)}</p>
+            <p className="mt-1 text-[10px] text-slate-500">Duración estimada: {pricingPreview.hours}h</p>
+            <p className="mt-1 text-[10px] text-slate-500">Tarifa chef: {money(pricingPreview.hourlyRate)}/h · base {money(pricingPreview.base)}</p>
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 bg-white p-3">
+            <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Roles sugeridos</p>
+            <p className="mt-1 text-[11px] text-slate-700">{suggestedRoles.join(" · ")}</p>
+          </div>
+        </div>
+      </Card>
+
+      {order?.geo ? (
+        <MapMock
+          home={order.geo.home}
+          chef={order.geo.chefNow}
+          chefStart={order.geo.chefStart}
+          status={order.status}
+          etaMinutes={order.etaMinutes}
+          courier={order.geo.courierNow}
+          courierEtaMinutes={order.grocery?.etaMinutes}
+          groceryStatus={order.grocery?.status}
+          groceryPartner={order.grocery?.partner}
+        />
+      ) : null}
+
+      {order ? (
+        <Card className="p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-sm font-semibold text-slate-900">Pedido activo</p>
+              <p className="mt-1 text-[11px] text-slate-600">
+                {order.draft.experienceName} · {order.draft.people} pax · {order.draft.date} {order.draft.time}
+              </p>
+              <p className="mt-2 text-[11px] text-slate-600">Dirección: {order.draft.addressLabel}</p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Badge label={`Estado: ${order.status}`} variant="soft" />
+              {order.grocery?.enabled ? <Badge label={`Compra: ${order.grocery.status}`} variant="outline" /> : <Badge label="Sin compra" variant="outline" />}
+              {typeof order.serviceProgress === "number" && order.status === "in_service" ? (
+                <Badge label={`Progreso: ${Math.round(order.serviceProgress * 100)}%`} variant="outline" />
+              ) : null}
+            </div>
+          </div>
+        </Card>
+      ) : null}
+
+      <div className="flex items-center justify-between">
+        <AutoSimControls order={order} setOrder={setOrder} />
+        {order ? (
+          <button
+            onClick={() => setOrder((p) => (p ? { ...p, status: "chef_notified", geo: p.geo ? { ...p.geo, progress: 0, chefNow: { ...p.geo.chefStart }, courierProgress: 0, courierNow: p.geo.courierStart ? { ...p.geo.courierStart } : p.geo.courierNow } : p.geo, serviceProgress: 0, autoDriver: false, grocery: p.grocery ? { ...p.grocery, status: p.grocery.enabled ? "dispatching" : "disabled", etaMinutes: p.grocery.enabled ? 15 : undefined, plannedAfterChefArriveMin: undefined, arrivedAtISO: undefined } : p.grocery } : p))}
+            className="rounded-full border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-800 hover:border-slate-400"
+          >
+            Reiniciar demo
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+};
+
+const ChefApp: React.FC<{ order: ActiveOrder | null; setOrder: React.Dispatch<React.SetStateAction<ActiveOrder | null>> }> = ({
+  order,
+  setOrder,
+}) => {
+  const chef = useMemo(() => {
+    const id = order?.assignedChefId || CHEFS[0].id;
+    return CHEFS.find((c) => c.id === id) || CHEFS[0];
+  }, [order?.assignedChefId]);
+
+  const accept = () => {
+    setOrder((p) => {
+      if (!p) return p;
+      return { ...p, status: "accepted", assignedChefId: chef.id, assignedChefName: chef.name };
+    });
+  };
+
+  const markArrived = () => {
+    setOrder((p) => {
+      if (!p) return p;
+      return { ...p, status: "arrived", etaMinutes: 0, geo: p.geo ? { ...p.geo, progress: 1, chefNow: { ...p.geo.home } } : p.geo };
+    });
+  };
+
+  const startService = () => {
+    setOrder((p) => {
+      if (!p) return p;
+      return { ...p, status: "in_service", serviceProgress: p.serviceProgress ?? 0 };
+    });
+  };
+
+  const complete = () => {
+    setOrder((p) => {
+      if (!p) return p;
+      return { ...p, status: "completed", serviceProgress: 1, autoDriver: false };
+    });
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center gap-3">
+        <div className="inline-flex h-10 w-10 items-center justify-center rounded-2xl bg-indigo-600 text-white font-bold text-lg">
+          <ChefHat className="h-5 w-5" />
+        </div>
+        <div>
+          <p className="text-xs uppercase tracking-[0.2em] text-slate-500">Panel Chef</p>
+          <h2 className="text-lg font-semibold text-slate-900">Estado + seguridad + checkpoints</h2>
+        </div>
+      </div>
+
+      <Card className="p-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <p className="text-sm font-semibold text-slate-900">{chef.name}</p>
+            <p className="mt-1 text-[11px] text-slate-600">
+              {chef.location} · ★ {chef.rating} · {chef.safeLevel} · Libreta hasta {chef.sanitaryValidUntil}
+            </p>
+            <p className="mt-2 text-[11px] text-slate-700">Especialidades: {chef.specialties.join(" · ")}</p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              onClick={accept}
+              disabled={!order || order.status !== "chef_notified"}
+              className="rounded-full bg-slate-900 px-4 py-2 text-xs font-medium text-white disabled:opacity-50"
+            >
+              Aceptar pedido
+            </button>
+            <button
+              onClick={markArrived}
+              disabled={!order || (order.status !== "on_the_way" && order.status !== "accepted")}
+              className="rounded-full border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-800 disabled:opacity-50"
+            >
+              Marcar llegada
+            </button>
+            <button
+              onClick={startService}
+              disabled={!order || order.status !== "arrived"}
+              className="rounded-full border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-800 disabled:opacity-50"
+            >
+              Iniciar servicio
+            </button>
+            <button
+              onClick={complete}
+              disabled={!order || order.status !== "in_service"}
+              className="rounded-full bg-emerald-600 px-4 py-2 text-xs font-medium text-white disabled:opacity-50"
+            >
+              Completar
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-4 grid gap-3 md:grid-cols-3">
+          <IconPill icon={<MapPin className="h-4 w-4" />} title="Geolocalización" desc="Checkpoints automáticos en ruta y en destino (anti-offplatform)." />
+          <IconPill icon={<AlertTriangle className="h-4 w-4" />} title="Botón SOS" desc="Alerta interna + contacto rápido + protocolo (demo)." />
+          <IconPill icon={<Clock className="h-4 w-4" />} title="Horas extra" desc="Solo con solicitud y aprobación en app; no se cobra por demoras del chef." />
+        </div>
+      </Card>
+
+      {order ? (
+        <Card className="p-4">
+          <p className="text-sm font-semibold text-slate-900">Servicio asignado</p>
+          <p className="mt-1 text-[11px] text-slate-600">{order.draft.experienceName} · {order.draft.people} pax · {order.draft.addressLabel}</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <Badge label={`Estado: ${order.status}`} variant="soft" />
+            {order.grocery?.enabled ? <Badge label={`Compra: ${order.grocery.status}`} variant="outline" /> : null}
+          </div>
+        </Card>
+      ) : null}
+    </div>
+  );
+};
+
+const TrackingApp: React.FC<{ order: ActiveOrder | null; setOrder: React.Dispatch<React.SetStateAction<ActiveOrder | null>> }> = ({
+  order,
+  setOrder,
+}) => {
+  const runner = order?.grocery?.runner;
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center gap-3">
+        <div className="inline-flex h-10 w-10 items-center justify-center rounded-2xl bg-slate-900 text-white font-bold text-lg">
+          <Navigation className="h-5 w-5" />
+        </div>
+        <div>
+          <p className="text-xs uppercase tracking-[0.2em] text-slate-500">Tracking</p>
+          <h2 className="text-lg font-semibold text-slate-900">Chef + compra (coordinación)</h2>
+        </div>
+      </div>
+
+      {order?.geo ? (
+        <MapMock
+          home={order.geo.home}
+          chef={order.geo.chefNow}
+          chefStart={order.geo.chefStart}
+          status={order.status}
+          etaMinutes={order.etaMinutes}
+          courier={order.grocery?.status === "handed_off" ? undefined : order.geo.courierNow}
+          courierEtaMinutes={order.grocery?.etaMinutes}
+          groceryStatus={order.grocery?.status}
+          groceryPartner={order.grocery?.partner}
+        />
+      ) : (
+        <Card className="p-4">
+          <p className="text-sm font-semibold text-slate-900">Sin pedido</p>
+          <p className="mt-1 text-[11px] text-slate-600">Generá un pedido desde la solapa Usuario.</p>
+        </Card>
+      )}
+
+      {order?.grocery?.enabled ? (
+        <Card className="p-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <p className="text-sm font-semibold text-slate-900">Compra de ingredientes</p>
+              <p className="mt-1 text-[11px] text-slate-600">
+                Partner: <span className="font-semibold">{order.grocery.partner.toUpperCase()}</span> · Estado: <span className="font-semibold">{order.grocery.status}</span>
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Badge label={`Carrito: ${money(order.grocery.cartUSD)}`} variant="outline" />
+              <Badge label={`Fee: ${money(order.grocery.serviceFeeUSD)}`} variant="outline" />
+            </div>
+          </div>
+
+          {runner ? (
+            <div className="mt-3 rounded-2xl border border-slate-200 bg-white p-3">
+              <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Runner</p>
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-semibold text-slate-900">
+                    {runner.name} · ★ {runner.rating}
+                  </p>
+                  <p className="mt-1 text-[11px] text-slate-600">
+                    Vehículo: {runner.vehicle} {runner.plate ? `· Patente ${runner.plate}` : ""}
+                  </p>
+                </div>
+                <button
+                  onClick={() => window.alert("Demo: llamada al runner")}
+                  className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-800 hover:border-slate-400"
+                >
+                  <PhoneCall className="h-3.5 w-3.5" />
+                  Contactar
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          <p className="mt-3 text-[11px] text-slate-600">
+            SLA demo: la compra llega entre <span className="font-semibold">5 y 15 min</span> después de la llegada del chef.
+          </p>
+        </Card>
+      ) : null}
+
+      <div className="flex items-center justify-between">
+        <AutoSimControls order={order} setOrder={setOrder} />
+        {order ? (
+          <button
+            onClick={() => setOrder((p) => (p ? { ...p, autoDriver: false } : p))}
+            className="rounded-full border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-800 hover:border-slate-400"
+          >
+            Pausar auto
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+};
+
+// -----------------------------------------
+// APP PRINCIPAL (tabs)
+// -----------------------------------------
+
+const TabBtn: React.FC<{ active?: boolean; onClick: () => void; children: React.ReactNode }> = ({ active, onClick, children }) => (
+  <button
+    onClick={onClick}
+    className={`rounded-full px-4 py-2 text-xs font-medium transition ${active ? "bg-slate-900 text-white" : "border border-slate-200 bg-white text-slate-800 hover:border-slate-400"}`}
+  >
+    {children}
+  </button>
+);
+
+export default function App() {
+  const [tab, setTab] = useState<"user" | "payments" | "chef" | "tracking">("user");
+  const [order, setOrder] = useState<ActiveOrder | null>(null);
+
+  // quick sanity tests (no framework)
+  useEffect(() => {
+    const p = estimateUSD(4, "cocina-servicio", ["Chef", "Serve"], EXPERIENCES[0]);
+    console.assert(p.hours >= 4, "hours should be >= 4 for cocina-servicio");
+    const settle = computeSettlement(p, { status: "unpaid", method: "card", tip: 10, platformFeeRate: 0.18, processorFeeRate: 0.03, processorFixed: 0.3 });
+    console.assert(settle.totalCharge >= p.subtotal, "totalCharge should include tip");
+  }, []);
+
+  return (
+    <div className="min-h-screen bg-gradient-to-b from-slate-50 to-white p-4">
+      <div className="mx-auto w-full max-w-5xl space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="text-xs uppercase tracking-[0.2em] text-slate-500">CHFRDT – Demo</p>
+            <h1 className="text-xl font-semibold text-slate-900">Chef a domicilio (mockup de negociación)</h1>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <TabBtn active={tab === "user"} onClick={() => setTab("user")}>Usuario</TabBtn>
+            <TabBtn active={tab === "payments"} onClick={() => setTab("payments")}>Pagos</TabBtn>
+            <TabBtn active={tab === "chef"} onClick={() => setTab("chef")}>Chef</TabBtn>
+            <TabBtn active={tab === "tracking"} onClick={() => setTab("tracking")}>Tracking</TabBtn>
+          </div>
+        </div>
+
+        {tab === "user" ? <UserApp order={order} setOrder={setOrder} /> : null}
+        {tab === "payments" ? <PaymentsApp order={order} setOrder={setOrder} /> : null}
+        {tab === "chef" ? <ChefApp order={order} setOrder={setOrder} /> : null}
+        {tab === "tracking" ? <TrackingApp order={order} setOrder={setOrder} /> : null}
+
+        <p className="text-[10px] text-slate-500">
+          Demo interactiva (sin APIs). Objetivo: vender el concepto, el control end-to-end y la coordinación automática chef + compra.
+        </p>
+      </div>
+    </div>
+  );
+}
